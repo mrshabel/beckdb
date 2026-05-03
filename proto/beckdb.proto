@@ -1,0 +1,84 @@
+syntax = "proto3";
+
+package proto;
+
+option go_package = "github.com/mrshabel/beckdb/proto";
+
+// BeckDB is a replicated database service
+service BeckDB {
+  // Set stores an entry to beckdb
+  rpc Set(SetRequest)               returns (SetResponse);
+  // Get retrieves an entry from beckdb
+  rpc Get(GetRequest)               returns (GetResponse);
+  // Delete removes an entry from beckdb
+  rpc Delete(DeleteRequest)         returns (DeleteResponse);
+  // GetServers returns a list of servers in the cluster
+  rpc GetServers(GetServersRequest) returns (GetServersResponse);
+}
+
+// message definitions
+
+message SetRequest {
+  string key   = 1;
+  bytes  value = 2;
+}
+
+message SetResponse {}
+
+message GetRequest {
+  string           key   = 1;
+  ConsistencyLevel level = 2;
+}
+
+message GetResponse {
+  bytes value = 1;
+}
+
+message DeleteRequest {
+  string key = 1;
+}
+
+message DeleteResponse {}
+
+// ConsistencyLevel controls how reads are served to clients
+// Local serves reads from any replica server which may be lagging
+// Leader serves reads from the primary server with the most consistent state. this is the default
+enum ConsistencyLevel {
+  CONSISTENCY_LEVEL_UNSPECIFIED = 0;
+  CONSISTENCY_LEVEL_LOCAL       = 1;
+  CONSISTENCY_LEVEL_LEADER      = 2;
+}
+
+// cluster membership
+
+message GetServersRequest {}
+
+message GetServersResponse {
+  repeated Server servers = 1;
+}
+
+// Server is a single node instance in the cluster
+message Server {
+  string id        = 1;
+  string rpc_addr  = 2;
+  bool   is_leader = 3;
+}
+
+// internal raft commands
+message Command {
+  CommandType type  = 1;
+
+  string      key   = 2;
+  bytes       value = 3;
+}
+
+enum CommandType {
+  COMMAND_TYPE_UNSPECIFIED         = 0;
+  COMMAND_TYPE_SET         = 1;
+  COMMAND_TYPE_DELETE      = 2;
+}
+
+message KVEntry {
+  string key   = 1;
+  bytes  value = 2;
+}
