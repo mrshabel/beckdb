@@ -41,8 +41,8 @@ message DeleteRequest {
 message DeleteResponse {}
 
 // ConsistencyLevel controls how reads are served to clients
-// Local serves reads from any replica server which may be lagging
-// Leader serves reads from the primary server with the most consistent state. this is the default
+// Local (and the unspecified zero-value) serves reads from any replica server, which may be lagging. this is the default
+// Leader serves reads from the primary server with the most consistent state
 enum ConsistencyLevel {
   CONSISTENCY_LEVEL_UNSPECIFIED = 0;
   CONSISTENCY_LEVEL_LOCAL       = 1;

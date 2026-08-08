@@ -41,40 +41,43 @@ type Node struct {
 	fsm       *FSM
 	cfg       *NodeConfig
 	logger    *slog.Logger
+	// hasExistingState marks a node that already has persisted raft state so it can resume without re-joining
+	hasExistingState bool
 }
 
 // NewNode starts a raft-based node while setting up the data directories and tcp transport
 func NewNode(cfg *NodeConfig, store *beck.BeckDB, ln net.Listener) (*Node, error) {
 	// setup finite-state machine
 	fsm := newFSM(store)
-	r, boltStore, err := setupRaft(cfg, fsm, ln)
+	r, boltStore, hasState, err := setupRaft(cfg, fsm, ln)
 	if err != nil {
 		return nil, fmt.Errorf("failed to start new raft node: %w", err)
 	}
 
 	return &Node{
-		raft:      r,
-		boltStore: boltStore,
-		fsm:       fsm,
-		cfg:       cfg,
-		logger:    slog.Default().With("node_id", cfg.NodeID),
+		raft:             r,
+		boltStore:        boltStore,
+		fsm:              fsm,
+		cfg:              cfg,
+		logger:           slog.Default().With("node_id", cfg.NodeID),
+		hasExistingState: hasState,
 	}, nil
 }
 
-func setupRaft(cfg *NodeConfig, fsm *FSM, ln net.Listener) (*raft.Raft, *raftboltdb.BoltStore, error) {
+func setupRaft(cfg *NodeConfig, fsm *FSM, ln net.Listener) (*raft.Raft, *raftboltdb.BoltStore, bool, error) {
 	// raft store
 	raftDir := filepath.Join(cfg.DataDir, "raft")
 	if err := os.MkdirAll(raftDir, 0o755); err != nil {
-		return nil, nil, fmt.Errorf("failed to create raft dir: %w", err)
+		return nil, nil, false, fmt.Errorf("failed to create raft dir: %w", err)
 	}
 
 	boltStore, err := raftboltdb.NewBoltStore(filepath.Join(raftDir, "raft.db"))
 	if err != nil {
-		return nil, nil, fmt.Errorf("failed to start raft bolt store: %w", err)
+		return nil, nil, false, fmt.Errorf("failed to start raft bolt store: %w", err)
 	}
 	snapStore, err := raft.NewFileSnapshotStore(raftDir, 2, os.Stderr)
 	if err != nil {
-		return nil, nil, fmt.Errorf("failed to start raft snapshot store: %w", err)
+		return nil, nil, false, fmt.Errorf("failed to start raft snapshot store: %w", err)
 	}
 
 	// setup raft transport with connection pooling
@@ -100,13 +103,13 @@ func setupRaft(cfg *NodeConfig, fsm *FSM, ln net.Listener) (*raft.Raft, *raftbol
 	// log store and stable store uses the same storage
 	r, err := raft.NewRaft(raftConfig, fsm, boltStore, boltStore, snapStore, transport)
 	if err != nil {
-		return nil, nil, fmt.Errorf("failed to setup raft: %w", err)
+		return nil, nil, false, fmt.Errorf("failed to setup raft: %w", err)
 	}
 
 	// verify no existing state is present before bootstrap
 	hasState, err := raft.HasExistingState(boltStore, boltStore, snapStore)
 	if err != nil {
-		return nil, nil, fmt.Errorf("failed to verify existing cluster state: %w", err)
+		return nil, nil, false, fmt.Errorf("failed to verify existing cluster state: %w", err)
 	}
 	if cfg.Bootstrap && !hasState {
 		if err = r.BootstrapCluster(raft.Configuration{
@@ -115,11 +118,11 @@ func setupRaft(cfg *NodeConfig, fsm *FSM, ln net.Listener) (*raft.Raft, *raftbol
 				Address: transport.LocalAddr(),
 			}},
 		}).Error(); err != nil {
-			return nil, nil, fmt.Errorf("failed to bootstrap cluster: %w", err)
+			return nil, nil, false, fmt.Errorf("failed to bootstrap cluster: %w", err)
 		}
 	}
 
-	return r, boltStore, nil
+	return r, boltStore, hasState, nil
 }
 
 // Set replicates a write to the cluster
@@ -257,6 +260,10 @@ func (n *Node) GetServers() ([]*beckpb.Server, error) {
 
 func (n *Node) IsLeader() bool {
 	return n.raft.State() == raft.Leader
+}
+
+func (n *Node) HasExistingState() bool {
+	return n.hasExistingState
 }
 
 func (n *Node) LeaderAddr() (string, error) {

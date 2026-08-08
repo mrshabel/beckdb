@@ -45,20 +45,25 @@ func NewResolver() *Resolver {
 	}
 }
 
-var _ resolver.Builder = (*Resolver)(nil)
 var _ resolver.Resolver = (*Resolver)(nil)
 
-// register resolver on initialization
+// resolverBuilder builds a fresh resolver so clients dont share state
+type resolverBuilder struct{}
+
+var _ resolver.Builder = (*resolverBuilder)(nil)
+
+// register resolver builder on initialization
 func init() {
-	resolver.Register(NewResolver())
+	resolver.Register(&resolverBuilder{})
 }
 
 // identifier for this custom loadbalancer resolver. grpc matches client url against this to determine the loadbalancer to choose
-func (r *Resolver) Scheme() string {
+func (b *resolverBuilder) Scheme() string {
 	return Name
 }
 
-func (r *Resolver) Build(target resolver.Target, clientConn resolver.ClientConn, opts resolver.BuildOptions) (resolver.Resolver, error) {
+func (b *resolverBuilder) Build(target resolver.Target, clientConn resolver.ClientConn, opts resolver.BuildOptions) (resolver.Resolver, error) {
+	r := NewResolver()
 	r.clientConn = clientConn
 
 	r.dialOpts = []grpc.DialOption{grpc.WithTransportCredentials(insecure.NewCredentials())}
@@ -78,15 +83,8 @@ func (r *Resolver) Build(target resolver.Target, clientConn resolver.ClientConn,
 		`{"loadBalancingConfig": [{"%s": {}}]}`, Name,
 	))
 
-	// stop previous background sync
-	r.mu.Lock()
-	// defer r.mu.Unlock()
-	if r.stopCh != nil {
-		close(r.stopCh)
-	}
 	stopCh := make(chan struct{})
 	r.stopCh = stopCh
-	r.mu.Unlock()
 
 	// resolve server cluster details then start background sync
 	r.ResolveNow(resolver.ResolveNowOptions{})

@@ -75,13 +75,13 @@ func main() {
 
 	slog.Info("node started", "node_id", *nodeID, "addr", mux.Addr())
 
-	// join cluster and wait until ready
-	if *bootstrap {
+	// for nodes with existing raft state, once leader is online, node is ready to go
+	if *bootstrap || node.HasExistingState() {
 		if err := node.WaitForLeader(5 * time.Second); err != nil {
 			slog.Error("wait for leader", "err", err)
 			os.Exit(1)
 		}
-		slog.Info("cluster bootstrapped", "node_id", *nodeID)
+		slog.Info("cluster ready", "node_id", *nodeID, "bootstrap", *bootstrap)
 	} else {
 		if err := httpSrv.JoinCluster(*joinAddr, *nodeID, mux.Addr().String()); err != nil {
 			slog.Error("join cluster failed", "addr", *joinAddr, "err", err)
