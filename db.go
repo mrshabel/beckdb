@@ -2,6 +2,8 @@ package beck
 
 import (
 	"fmt"
+	"os"
+	"path/filepath"
 	"sync"
 	"time"
 )
@@ -18,6 +20,12 @@ type BeckDB struct {
 	activeIndex int
 	cfg         *Config
 	mu          sync.RWMutex
+	opened      bool
+
+	// signal for background workers to stop
+	stopCh chan struct{}
+	// track background workers
+	wg sync.WaitGroup
 }
 
 // Open a new or existing beck datastore with additional options.
@@ -26,7 +34,11 @@ type BeckDB struct {
 // The directory must be readable and writable by this process, and
 // only one process may open a Bitcask with read write at a time.
 func Open(cfg *Config) (*BeckDB, error) {
-	db := &BeckDB{oldDataFiles: make(map[int]*datafile)}
+	db := &BeckDB{
+		oldDataFiles: make(map[int]*datafile),
+		stopCh:       make(chan struct{}),
+		opened:       true,
+	}
 	if err := cfg.validate(); err != nil {
 		return nil, err
 	}
@@ -93,8 +105,9 @@ func Open(cfg *Config) (*BeckDB, error) {
 	}
 
 	// monitor active datafile and merge old datafiles
-	go db.Merge()
-	go db.trackActiveDatafile()
+	db.wg.Add(2)
+	go db.runMerge()
+	go db.runTrackActiveDatafile()
 
 	return db, nil
 }
@@ -103,6 +116,10 @@ func Open(cfg *Config) (*BeckDB, error) {
 func (db *BeckDB) Get(key string) ([]byte, error) {
 	db.mu.Lock()
 	defer db.mu.Unlock()
+
+	if !db.opened {
+		return nil, ErrDatabaseNotOpen
+	}
 
 	// retrieve header from keydir
 	header := db.keyDir.get(key)
@@ -135,6 +152,10 @@ func (db *BeckDB) Put(key string, val []byte) error {
 	db.mu.Lock()
 	defer db.mu.Unlock()
 
+	if !db.opened {
+		return ErrDatabaseNotOpen
+	}
+
 	if err := validateEntry(key, val); err != nil {
 		return err
 	}
@@ -152,6 +173,10 @@ func (db *BeckDB) Put(key string, val []byte) error {
 func (db *BeckDB) Delete(key string) error {
 	db.mu.Lock()
 	defer db.mu.Unlock()
+
+	if !db.opened {
+		return ErrDatabaseNotOpen
+	}
 
 	// check if val exists
 	if header := db.keyDir.get(key); header == nil {
@@ -185,6 +210,25 @@ func (db *BeckDB) Sync() error {
 
 // Close shutdowns the application and mark the current active-file as old
 func (db *BeckDB) Close() error {
+	// check state and signal workers to stop
+	db.mu.Lock()
+	if !db.opened {
+		db.mu.Unlock()
+		return nil
+	}
+	db.opened = false
+
+	select {
+	// channel closed
+	case <-db.stopCh:
+	default:
+		close(db.stopCh)
+	}
+	db.mu.Unlock()
+
+	// wait for workers to complete shutdown
+	db.wg.Wait()
+
 	db.mu.Lock()
 	defer db.mu.Unlock()
 
@@ -201,28 +245,143 @@ func (db *BeckDB) Close() error {
 	return nil
 }
 
-// Merge runs a background worker that periodically merge old datafiles
-func (db *BeckDB) Merge() {
+// runMerge is the background worker that periodically merges old datafiles
+func (db *BeckDB) runMerge() {
+	defer db.wg.Done()
 	ticker := time.NewTicker(db.cfg.MergeInterval)
 	defer ticker.Stop()
 
-	for range ticker.C {
-		if err := db.Compact(); err != nil {
-			// silently swallow error
+	for {
+		select {
+		case <-db.stopCh:
+			return
+		case <-ticker.C:
+			if err := db.Compact(); err != nil {
+				// silently swallow error
+			}
 		}
 	}
 }
 
-// trackActiveDatafile monitors the active datafile to ensure it has not crossed the file limit
-func (db *BeckDB) trackActiveDatafile() {
+// Merge starts the merge background loop to merge all old datafiles
+func (db *BeckDB) Merge() {
+	db.runMerge()
+}
+
+// Iterate yields a generator to process each live key-value pair and stops on error
+func (db *BeckDB) Iterate(fn func(key string, val []byte) error) error {
+	keys := db.ListKeys()
+
+	// process live keys
+	for _, key := range keys {
+		val, err := db.Get(key)
+		if err != nil {
+			// key deleted so we skip
+			if err == ErrKeyNotFound || err == ErrInvalidKey {
+				continue
+			}
+			return fmt.Errorf("iterator error (%v): %w", key, err)
+		}
+
+		// yield result
+		if err := fn(key, val); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+// Reset closes all open datafiles, wipes the entire data directory and reopens a fresh store
+func (db *BeckDB) Reset() error {
+	// check state and signal workers to stop
+	db.mu.Lock()
+	if !db.opened {
+		db.mu.Unlock()
+		return nil
+	}
+
+	select {
+	// channel closed
+	case <-db.stopCh:
+	default:
+		close(db.stopCh)
+	}
+	db.mu.Unlock()
+
+	// wait for workers to complete shutdown
+	db.wg.Wait()
+
+	// wipe store and recreate
+	db.mu.Lock()
+	defer db.mu.Unlock()
+
+	// close all datafiles
+	if err := db.activeDatafile.close(); err != nil {
+		return fmt.Errorf("failed to close active datafile during reset: %w", err)
+	}
+	for _, datafile := range db.oldDataFiles {
+		if err := datafile.close(); err != nil {
+			return fmt.Errorf("failed to close old datafile during reset: %w", err)
+		}
+	}
+
+	// remove data and hint files
+	entries, err := os.ReadDir(db.cfg.DataDir)
+	if err != nil {
+		return fmt.Errorf("failed to read data directory during reset: %w", err)
+	}
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
+
+		extension := filepath.Ext(entry.Name())
+		if extension != datafileExt && extension != hintFileExt && extension != mergedFileExt {
+			continue
+		}
+
+		if err := os.Remove(filepath.Join(db.cfg.DataDir, entry.Name())); err != nil {
+			return fmt.Errorf("failed to remove file during reset: %w", err)
+		}
+	}
+
+	// reset db state
+	db.keyDir = NewKeyDir()
+	db.oldDataFiles = make(map[int]*datafile)
+	db.activeIndex = 1
+
+	// open fresh datafile
+	activePath := getDatafilePath(db.cfg.DataDir, db.activeIndex)
+	db.activeDatafile, err = NewDatafile(activePath, false, db.cfg.SyncOnWrite, db.cfg.SyncInterval)
+	if err != nil {
+		return fmt.Errorf("failed to open active datafile during reset: %w", err)
+	}
+
+	// restart background workers
+	db.stopCh = make(chan struct{})
+	db.wg.Add(2)
+	go db.runMerge()
+	go db.runTrackActiveDatafile()
+
+	return nil
+}
+
+// runTrackActiveDatafile monitors the active datafile to ensure it has not crossed the file limit
+func (db *BeckDB) runTrackActiveDatafile() {
+	defer db.wg.Done()
 	ticker := time.NewTicker(db.cfg.TrackActiveDatafileInterval)
 	defer ticker.Stop()
 	maxWaitInterval := 10 * time.Minute
 
-	for range ticker.C {
-		// increase wait time if file wasn't rotated
-		if !db.RotateActiveDatafile() {
-			ticker.Reset(min(2*db.cfg.TrackActiveDatafileInterval, maxWaitInterval))
+	for {
+		select {
+		case <-db.stopCh:
+			return
+		case <-ticker.C:
+			if !db.RotateActiveDatafile() {
+				ticker.Reset(min(2*db.cfg.TrackActiveDatafileInterval, maxWaitInterval))
+			}
 		}
 	}
 }
